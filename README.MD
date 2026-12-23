@@ -24,6 +24,12 @@ ArchStore is not intended to replace Pacman or Yay. It builds upon these existin
 
 ### Software Discovery
 - Browse available Arch Linux packages.
+- Browse package cards and open them directly for full details.
+- Sort results by name, source, or installation state.
+- Use cached search and package metadata while results refresh in the background.
+- Use `Ctrl+L` or `/` to focus search and `Escape` to leave package details.
+- Browse every installed package with explicit, repository, and AUR status filters.
+- Refresh installed package state and see live package-operation progress.
 - Search by package name and description.
 - Explore software categories.
 - Discover development tools, utilities, multimedia applications and more.
@@ -92,11 +98,11 @@ The project follows a modular architecture to separate the graphical interface, 
 ```text
 archstore/
 │
-├── main.py
+├── archstore.py
 ├── requirements.txt
 ├── README.md
 ├── AGENTS.md
-├── DETAILED_DESCRIPTION.md
+├── DETAILS.MD
 │
 ├── src/
 │   ├── core/
@@ -147,12 +153,10 @@ AUR functionality will be unavailable if Yay is not installed, but official repo
 
 ## Installation
 
-*Installation instructions will be finalised as the project becomes functional.*
-
 ### Clone the Repository
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/ArchStore.git
+git clone https://github.com/brightmoth/ArchStore.git
 cd ArchStore
 ```
 
@@ -172,10 +176,19 @@ pip install -r requirements.txt
 ### Run ArchStore
 
 ```bash
-python main.py
+python archstore.py
 ```
 
-Note: These are the intended development commands. A complete installation and system integration process will be documented once the initial implementation is available.
+ArchStore refuses to run as root. Pacman operations use `pkexec`/Polkit, while AUR
+operations open an available terminal so Yay can handle build review and prompts.
+
+### Installing Yay
+
+If Yay is missing, open **Settings** and select **Install Yay**. ArchStore asks for
+confirmation, uses Polkit to ensure `git` and `base-devel` are installed, and then
+opens a terminal in a temporary cloned Yay source directory. Review the PKGBUILD,
+then type `BUILD` to run `makepkg -si`. The terminal is intentionally kept open for
+review; ArchStore does not install or build in the background.
 
 ---
 
@@ -185,17 +198,15 @@ ArchStore will be developed incrementally.
 
 | Phase | Description | Status |
 |---|---|---|
-| 1 | Application foundation and GUI | Planned |
-| 2 | Pacman integration | Planned |
-| 3 | Package searching and information | Planned |
-| 4 | Installation and removal | Planned |
-| 5 | Improved package discovery | Planned |
-| 6 | AUR integration through Yay | Planned |
-| 7 | Updates management | Planned |
-| 8 | Settings and UI refinement | Planned |
-| 9 | Testing and initial release | Planned |
-
-The initial development focus is a functional Pacman frontend. AUR support will follow once the core package management functionality is stable.
+| 1 | Application foundation and GUI | Implemented |
+| 2 | Pacman integration | Implemented |
+| 3 | Package searching and information | Implemented |
+| 4 | Installation and removal | Implemented |
+| 5 | Improved package discovery | Implemented |
+| 6 | AUR integration through Yay | Implemented |
+| 7 | Updates management | Implemented |
+| 8 | Settings and UI refinement | Implemented |
+| 9 | Testing and initial release | In progress |
 
 ---
 
@@ -249,17 +260,17 @@ Additional project documentation:
 |---|---|
 | `README.md` | Project introduction, requirements and setup |
 | `AGENTS.md` | Instructions and development guidelines for AI coding agents |
-| `DETAILED_DESCRIPTION.md` | Full application specification and feature descriptions |
+| `DETAILS.MD` | Full application specification and feature descriptions |
 
 ---
 
 ## Project Status
 
-<escape>🚧</escape> **Early Development / Planning**
+**Functional prototype**
 
-ArchStore is currently in its planning and initial development stage.
-
-Features described in this README represent the intended functionality and are not necessarily implemented yet.
+ArchStore includes working Pacman search, package details, installed-package
+browsing, update checks, Polkit-backed official operations, AUR detection, and
+terminal-backed Yay operations. Real system testing is still required on Arch Linux.
 
 ---
 

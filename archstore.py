@@ -21,11 +21,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QFrame, QGridLayout, QListWidget, QMainWindow, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QScrollArea, QStackedWidget, QTreeWidget,
+    QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 # ---------------------------------------------------------------- config
@@ -127,33 +128,68 @@ def parse_info(text: str) -> list[dict[str, str]]:
     return blocks
 
 
+def parse_updates(text: str, source: str) -> list[tuple[str, str, str, str]]:
+    """Parse `checkupdates`, `pacman -Qu`, or `yay -Qua` update lines."""
+    rows = []
+    for line in text.splitlines():
+        match = re.match(r"^(\S+)\s+(\S+)\s+->\s+(\S+)(?:\s+.*)?$", line)
+        if match:
+            rows.append((match.group(1), match.group(2),
+                         match.group(3), source))
+    return rows
+
+
 class Backend:
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.pacman = shutil.which("pacman")
         self.yay = shutil.which("yay")
+        self._installed_names: set[str] = set()
 
     @property
     def aur(self) -> bool:
         return bool(self.yay and self.cfg["aur"])
 
     def installed_names(self) -> set[str]:
-        return set(run(["pacman", "-Qq"]).split())
+        names = set(run(["pacman", "-Qq"]).split())
+        self._installed_names = names
+        return names
+
+    def reconcile_installed(self, packages: list[Package]) -> list[Package]:
+        if not self._installed_names:
+            self.installed_names()
+        for package in packages:
+            if package.source != "AUR":
+                package.installed = package.name in self._installed_names
+        return packages
 
     def search(self, query: str, source: str) -> tuple[list[Package], str]:
         # pacman treats terms as regex, so escape metacharacters.
         terms = [re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", t) for t in query.split()]
         results, warning = [], ""
-        if source != "AUR":
+        if source != "AUR" and self.pacman:
             results += parse_search(run(["pacman", "-Ss", "--", *terms], ok=(0, 1)))
+        elif source != "AUR":
+            warning = "Pacman is missing."
         if source != "Official" and self.aur and len(query) >= 3:
             try:  # an AUR/network failure must not hide official results
                 results += parse_search(
                     run(["yay", "-Ss", "--aur", "--", *terms], ok=(0, 1)))
             except (RuntimeError, subprocess.TimeoutExpired) as exc:
-                warning = f"AUR search failed: {exc}"
+                warning = f"{warning} AUR search failed: {exc}".strip()
+        elif source == "AUR" and not self.aur:
+            warning = f"{warning} AUR results are unavailable: yay is missing or disabled.".strip()
+        seen: set[tuple[str, str]] = set()
+        unique: list[Package] = []
+        for package in results:
+            key = (package.source, package.name)
+            if key not in seen:
+                seen.add(key)
+                unique.append(package)
+        results = unique
         low = query.lower()
         results.sort(key=lambda p: (p.name != low, low not in p.name, p.name))
+        self.reconcile_installed(results)
         return results[:400], warning
 
     def installed(self) -> list[Package]:
@@ -179,7 +215,10 @@ class Backend:
         name = check_name(pkg.name)
         local = parse_info(run(["pacman", "-Qi", "--", name], ok=(0, 1)))
         tool = "yay" if pkg.source == "AUR" and self.yay else "pacman"
-        remote = parse_info(run([tool, "-Si", "--", name], ok=(0, 1)))
+        try:
+            remote = parse_info(run([tool, "-Si", "--", name], ok=(0, 1)))
+        except (RuntimeError, subprocess.TimeoutExpired):
+            remote = []
         info = (remote[0] if remote else {}) | {
             k: v for k, v in (local[0] if local else {}).items()
             if k in ("Installed Size", "Install Reason")}
@@ -195,16 +234,14 @@ class Backend:
         else:
             text = run(["pacman", "-Qu"], ok=(0, 1))
             note = "Install pacman-contrib for fresh results; this list may be stale."
-        rows = [(*line.split(), "Official") for line in text.splitlines() if " -> " in line]
+        rows = parse_updates(text, "Official")
         if self.aur:
             try:
                 text = run(["yay", "-Qua"], ok=(0, 1), timeout=180)
-                rows += [(*line.split()[:4], "AUR")
-                         for line in text.splitlines() if " -> " in line]
+                rows += parse_updates(text, "AUR")
             except (RuntimeError, subprocess.TimeoutExpired) as exc:
                 note += f" AUR check failed: {exc}"
-        # (name, old, "->", new, source) -> (name, old, new, source)
-        return [(r[0], r[1], r[3], r[-1]) for r in rows], note
+        return rows, note
 
     def preview(self, action: str, name: str) -> str:
         """Ask pacman what would change, without changing anything."""
@@ -249,6 +286,10 @@ def stylesheet(theme: str, app: QApplication) -> str:
         else ("#ffffff", "#f1f4f7", "#1c232b", "#d5dce4"))
     return f"""
     QWidget {{ background: {bg}; color: {text}; font-size: 14px; }}
+    QFrame#packageCard {{ background: {panel}; border: 1px solid {line};
+        border-radius: 8px; }}
+    QLabel#packageName {{ font-size: 16px; font-weight: 600; }}
+    QLabel#packageMeta {{ color: #1793d1; font-size: 12px; }}
     QListWidget {{ background: {panel}; border: none; padding: 8px; }}
     QListWidget::item {{ padding: 10px; border-radius: 4px; }}
     QListWidget::item:selected {{ background: #1793d1; color: white; }}
@@ -308,6 +349,12 @@ class PackageList(QTreeWidget):
 
     def show_packages(self, packages: list[Package]):
         self.clear()
+        if not packages:
+            empty = QLabel("No packages match the current filters.")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setContentsMargins(20, 40, 20, 40)
+            self.grid.addWidget(empty, 0, 0)
+            return
         fallback = QIcon.fromTheme("package-x-generic")
         for p in packages:
             status = "Installed" if p.installed else ""
@@ -318,6 +365,79 @@ class PackageList(QTreeWidget):
             item.setData(0, Qt.ItemDataRole.UserRole, p)
             item.setToolTip(3, p.description)
             self.addTopLevelItem(item)
+
+
+def sort_packages(packages: list[Package], mode: str) -> list[Package]:
+    if mode == "Name":
+        return sorted(packages, key=lambda p: p.name.lower())
+    if mode == "Source":
+        return sorted(packages, key=lambda p: (p.source, p.name.lower()))
+    if mode == "Installed":
+        return sorted(packages, key=lambda p: (not p.installed, p.name.lower()))
+    return list(packages)
+
+
+class PackageGrid(QScrollArea):
+    """Card-based package browser."""
+
+    def __init__(self, open_package):
+        super().__init__()
+        self.open_package = open_package
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.container = QWidget()
+        self.grid = QGridLayout(self.container)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.grid.setSpacing(10)
+        self.setWidget(self.container)
+
+    def clear(self):
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+    def show_packages(self, packages: list[Package]):
+        self.clear()
+        if not packages:
+            empty = QLabel("No packages match the current filters.")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setContentsMargins(20, 40, 20, 40)
+            self.grid.addWidget(empty, 0, 0)
+            return
+        for index, package in enumerate(packages):
+            card = QFrame()
+            card.setObjectName("packageCard")
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            card.mouseReleaseEvent = lambda event, p=package: (
+                self.open_package(p)
+                if event.button() == Qt.MouseButton.LeftButton else None)
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(14, 12, 14, 12)
+
+            name = QLabel(package.name)
+            name.setObjectName("packageName")
+            card_layout.addWidget(name)
+
+            status = "Installed" if package.installed else "Not installed"
+            if package.installed and package.explicit is False:
+                status = "Dependency"
+            meta = QLabel(f"{package.source}  |  {status}")
+            meta.setObjectName("packageMeta")
+            card_layout.addWidget(meta)
+
+            description = QLabel(package.description or "No description available.")
+            description.setWordWrap(True)
+            description.setMinimumHeight(42)
+            card_layout.addWidget(description)
+
+            open_button = QPushButton("View details")
+            open_button.clicked.connect(
+                lambda _=False, p=package: self.open_package(p))
+            card_layout.addWidget(open_button)
+
+            row, column = divmod(index, 3)
+            self.grid.addWidget(card, row, column)
 
 
 class Window(QMainWindow):
@@ -332,6 +452,10 @@ class Window(QMainWindow):
         self.installed_cache: list[Package] = []
         self.current: Package | None = None
         self.process: QProcess | None = None
+        self.pending_yay_build = False
+        self.search_cache: dict[tuple[str, str], tuple[list[Package], str]] = {}
+        self.detail_cache: dict[tuple[str, str], dict[str, str]] = {}
+        self.category_cache: dict[str, list[Package]] = {}
         self.setWindowTitle("ArchStore")
         self.resize(1100, 720)
 
@@ -348,8 +472,17 @@ class Window(QMainWindow):
         self.log = QPlainTextEdit(readOnly=True)
         self.log.setMaximumHeight(160)
         self.log.hide()
+        self.operation_status = QLabel()
+        self.operation_status.setWordWrap(True)
+        self.operation_status.hide()
+        self.operation_progress = QProgressBar()
+        self.operation_progress.setRange(0, 0)
+        self.operation_progress.setMaximumHeight(14)
+        self.operation_progress.hide()
         right = QVBoxLayout()
         right.addWidget(self.stack)
+        right.addWidget(self.operation_status)
+        right.addWidget(self.operation_progress)
         right.addWidget(self.log)
         root = QWidget()
         layout = QHBoxLayout(root)
@@ -358,6 +491,11 @@ class Window(QMainWindow):
         self.setCentralWidget(root)
         self.apply_theme()
         self.nav.setCurrentRow(0)
+        if self.backend.pacman:
+            self.tasks.submit(self.backend.installed, self.set_installed)
+        QShortcut(QKeySequence("Ctrl+L"), self, activated=self.focus_search)
+        QShortcut(QKeySequence("/"), self, activated=self.focus_search)
+        QShortcut(QKeySequence("Escape"), self, activated=self.back_from_details)
 
     # ---- page builders
     def page(self, heading: str) -> tuple[QWidget, QVBoxLayout]:
@@ -375,7 +513,7 @@ class Window(QMainWindow):
                  f"yay: {'found' if self.backend.yay else 'missing'}"
         layout.addWidget(QLabel(status))
         layout.addWidget(QLabel("Featured software"))
-        self.featured = PackageList(self.open_details)
+        self.featured = PackageGrid(self.open_details)
         layout.addWidget(self.featured)
         return widget
 
@@ -386,13 +524,16 @@ class Window(QMainWindow):
                             self.cfg["source"])
         self.state = combo(["Any status", "Installed", "Not installed"],
                            lambda _: self.filter_results())
+        self.sort = combo(["Relevance", "Name", "Source", "Installed"],
+                          lambda _: self.filter_results(), "Relevance")
         row = QHBoxLayout()
         row.addWidget(self.query, 1)
         row.addWidget(self.source)
         row.addWidget(self.state)
+        row.addWidget(self.sort)
         self.status = QLabel()
         self.status.setWordWrap(True)
-        self.results = PackageList(self.open_details)
+        self.results = PackageGrid(self.open_details)
         self.found: list[Package] = []
         self.debounce = QTimer(singleShot=True, interval=400)
         self.debounce.timeout.connect(self.search)
@@ -411,8 +552,12 @@ class Window(QMainWindow):
         row = QHBoxLayout()
         row.addWidget(self.local_query, 1)
         row.addWidget(self.local_filter)
-        self.local_list = PackageList(self.open_details)
+        row.addWidget(button("Refresh", self.refresh_installed))
+        self.installed_status = QLabel("Loading installed packages...")
+        self.installed_status.setWordWrap(True)
+        self.local_list = PackageGrid(self.open_details)
         layout.addLayout(row)
+        layout.addWidget(self.installed_status)
         layout.addWidget(self.local_list)
         return widget
 
@@ -438,8 +583,13 @@ class Window(QMainWindow):
     def categories_page(self):
         widget, layout = self.page("Categories")
         self.category = combo(list(CATEGORIES), lambda _: self.load_category())
-        self.category_list = PackageList(self.open_details)
-        layout.addWidget(self.category)
+        self.category_sort = combo(["Name", "Source", "Installed"],
+                                   lambda _: self.load_category(), "Name")
+        row = QHBoxLayout()
+        row.addWidget(self.category)
+        row.addWidget(self.category_sort)
+        layout.addLayout(row)
+        self.category_list = PackageGrid(self.open_details)
         layout.addWidget(self.category_list)
         return widget
 
@@ -449,6 +599,13 @@ class Window(QMainWindow):
         aur.setChecked(self.cfg["aur"])
         aur.toggled.connect(lambda on: self.set_option("aur", on))
         layout.addWidget(aur)
+        layout.addWidget(QLabel("AUR helper"))
+        self.yay_status = QLabel()
+        self.yay_status.setWordWrap(True)
+        self.install_yay_button = button("Install Yay", self.install_yay)
+        self.update_yay_status()
+        layout.addWidget(self.yay_status)
+        layout.addWidget(self.install_yay_button)
         for label, key, values in (
                 ("Theme", "theme", ["system", "dark", "light"]),
                 ("Default search source", "source", ["All", "Official", "AUR"])):
@@ -475,6 +632,15 @@ class Window(QMainWindow):
         return widget
 
     # ---- navigation and loading
+    def focus_search(self):
+        self.nav.setCurrentRow(1)
+        self.query.setFocus()
+        self.query.selectAll()
+
+    def back_from_details(self):
+        if self.stack.currentIndex() == 6:
+            self.open_page(self.nav.currentRow())
+
     def open_page(self, index: int):
         self.stack.setCurrentIndex(index)
         if not self.backend.pacman:
@@ -493,7 +659,12 @@ class Window(QMainWindow):
 
         def done(packages):
             if chosen == self.category.currentText():  # ignore stale replies
-                self.category_list.show_packages(packages)
+                self.category_cache[chosen] = packages
+                shown = sort_packages(packages, self.category_sort.currentText())
+                self.category_list.show_packages(shown)
+        cached = self.category_cache.get(chosen)
+        if cached is not None:
+            done(cached)
         self.tasks.submit(lambda: self.backend.curated(CATEGORIES[chosen]), done)
 
     def search_for(self, text: str):
@@ -506,17 +677,28 @@ class Window(QMainWindow):
         query, source = self.query.text().strip(), self.source.currentText()
         self.search_id += 1
         ticket = self.search_id
-        self.found = []
-        self.results.clear()
         if len(query) < 2:
+            self.found = []
+            self.results.clear()
             self.status.setText("Type at least 2 characters.")
             return
-        self.status.setText("Searching...")
+        key = (query.lower(), source)
+        cached = self.search_cache.get(key)
+        if cached:
+            self.found, warning = cached
+            self.filter_results()
+            if warning:
+                self.status.setText(f"Cached result. {warning}")
+            else:
+                self.status.setText("Cached result. Refreshing...")
+        else:
+            self.status.setText("Searching...")
 
         def done(result):
             if ticket != self.search_id:
                 return
             self.found, warning = result
+            self.search_cache[key] = result
             self.filter_results()
             if warning:
                 self.status.setText(warning)
@@ -526,13 +708,23 @@ class Window(QMainWindow):
         wanted = self.state.currentText()
         shown = [p for p in self.found if wanted == "Any status"
                  or p.installed == (wanted == "Installed")]
+        shown = sort_packages(shown, self.sort.currentText())
         self.results.show_packages(shown)
         hint = "" if self.backend.aur else " AUR results are off or yay is missing."
         self.status.setText(f"{len(shown)} results.{hint}")
 
     def set_installed(self, packages):
         self.installed_cache = packages
+        explicit_count = sum(p.explicit is True for p in packages)
+        aurt_count = sum(p.source == "AUR" for p in packages)
+        self.installed_status.setText(
+            f"{len(packages)} packages installed "
+            f"({explicit_count} explicit, {aurt_count} AUR/local foreign).")
         self.filter_installed()
+
+    def refresh_installed(self):
+        self.installed_status.setText("Refreshing installed packages...")
+        self.tasks.submit(self.backend.installed, self.set_installed)
 
     def filter_installed(self):
         text, mode = self.local_query.text().lower(), self.local_filter.currentText()
@@ -557,13 +749,21 @@ class Window(QMainWindow):
         self.current = pkg
         self.stack.setCurrentIndex(6)
         self.detail_title.setText(pkg.name)
-        self.detail_text.setPlainText("Loading...")
-        self.action.setEnabled(False)
+        key = (pkg.source, pkg.name)
         while self.links.count():
             self.links.takeAt(0).widget().deleteLater()
+        cached = self.detail_cache.get(key)
+        if cached is not None:
+            self.show_details(pkg, cached)
+            self.detail_text.setPlainText(
+                self.detail_text.toPlainText() + "\n\nRefreshing package metadata...")
+        else:
+            self.detail_text.setPlainText("Loading...")
+            self.action.setEnabled(False)
 
         def done(info):
             if self.current is pkg:
+                self.detail_cache[key] = info
                 self.show_details(pkg, info)
         self.tasks.submit(lambda: self.backend.details(pkg), done)
 
@@ -609,10 +809,18 @@ class Window(QMainWindow):
     # ---- package operations
     def package_action(self):
         pkg = self.current
+        if pkg is None:
+            return
         action = "remove" if pkg.installed else "install"
         if action == "install" and pkg.source == "AUR":
-            # yay needs a real terminal for PKGBUILD review and sudo prompts
-            self.terminal(["yay", "-S", "--", check_name(pkg.name)])
+            name = check_name(pkg.name)
+            if self.ask(
+                f"Install {name} from the AUR?\n\n"
+                "AUR packages are community-provided. ArchStore will open a terminal "
+                "so you can review the PKGBUILD and build process before or during "
+                "installation.\n\nContinue?"
+            ):
+                self.terminal(["yay", "-S", "--", name])
             return
 
         def confirm(changes):
@@ -620,19 +828,56 @@ class Window(QMainWindow):
             if self.ask(f"{verb} these {pkg.source} packages?\n\n{changes}"):
                 flag = "-S" if action == "install" else "-R"
                 extra = ["--needed"] if action == "install" else []
-                self.privileged([flag, *extra, "--noconfirm", "--", pkg.name])
+                self.privileged(
+                    [flag, *extra, "--noconfirm", "--", pkg.name],
+                    f"{verb}ing {pkg.name}...")
         self.tasks.submit(lambda: self.backend.preview(action, pkg.name), confirm)
 
     def upgrade(self):
         if self.ask("Upgrade the whole system (pacman -Syu)? This can change many "
                     "packages and may need follow-up steps."):
-            self.privileged(["-Syu", "--noconfirm"])
+            self.privileged(["-Syu", "--noconfirm"], "Upgrading the system...")
+
+    def update_yay_status(self):
+        if self.backend.yay:
+            self.yay_status.setText("Yay is installed.")
+            self.install_yay_button.setText("Yay installed")
+            self.install_yay_button.setEnabled(False)
+        else:
+            self.yay_status.setText(
+                "Yay is not installed. ArchStore can install its build dependencies "
+                "and open a terminal for the community package build."
+            )
+            self.install_yay_button.setText("Install Yay")
+            self.install_yay_button.setEnabled(bool(self.backend.pacman))
+
+    def install_yay(self):
+        if self.backend.yay:
+            return
+        if not shutil.which("pkexec"):
+            return self.show_error("pkexec not found. Install polkit first.")
+        if not shutil.which("git"):
+            git_message = "ArchStore will install git and base-devel using Polkit."
+        else:
+            git_message = "ArchStore will ensure git and base-devel are installed using Polkit."
+        if not self.ask(
+            "Install Yay?\n\n"
+            f"{git_message}\n"
+            "After dependencies are prepared, ArchStore will open a terminal and run "
+            "a fixed build script for the Yay AUR package. Review the output before "
+            "making any changes in the terminal."
+        ):
+            return
+        self.pending_yay_build = True
+        self.privileged(
+            ["-S", "--needed", "--noconfirm", "--", "git", "base-devel"],
+            "Installing git and base-devel...")
 
     def ask(self, message: str) -> bool:
         return QMessageBox.question(self, "Confirm", message) == \
             QMessageBox.StandardButton.Yes
 
-    def privileged(self, args: list[str]):
+    def privileged(self, args: list[str], status: str = "Package operation running..."):
         """Only pacman is elevated, via polkit. The GUI stays unprivileged."""
         if self.process:
             return self.show_error("Another operation is still running.")
@@ -641,7 +886,12 @@ class Window(QMainWindow):
                                    "package managers and try again.")
         if not shutil.which("pkexec"):
             return self.show_error("pkexec not found. Install polkit.")
+        self.action.setEnabled(False)
+        self.action.setText("Working...")
         self.log.show()
+        self.operation_status.setText(status)
+        self.operation_status.show()
+        self.operation_progress.show()
         self.log.setPlainText("$ pacman " + " ".join(args) + "\n")
         proc = self.process = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -654,20 +904,48 @@ class Window(QMainWindow):
         proc.start("pkexec", [self.backend.pacman, *args])
 
     def operation_done(self, code: int, *_):
+        if self.process is None:
+            return
         self.process = None
         message = {0: "Done.", 126: "Authorisation cancelled.",
                    127: "Authorisation failed."}.get(code, f"Failed (exit {code}).")
+        self.operation_progress.hide()
+        self.operation_status.setText(message)
+        self.operation_status.show()
+        QTimer.singleShot(8000, lambda: self.operation_status.setVisible(
+            self.process is not None))
         self.log.appendPlainText(message)
         logging.info("operation finished: %s", code)
+        if self.pending_yay_build:
+            self.pending_yay_build = False
+            if code == 0:
+                script = Path(__file__).resolve().parent / "install_yay.sh"
+                self.terminal(["bash", str(script)], allow_missing_yay=True)
+            else:
+                self.show_error("Yay dependencies were not installed. The build was cancelled.")
+            self.backend.yay = shutil.which("yay")
+            self.update_yay_status()
+            return
+        self.search_cache.clear()
+        self.detail_cache.clear()
+        self.category_cache.clear()
+        self.tasks.submit(self.backend.installed, self.set_installed)
+        if self.backend.pacman:
+            self.tasks.submit(self.backend.installed_names, lambda _=None: None)
         if self.current and self.stack.currentIndex() == 6:
-            self.current.installed = False  # re-read the real state
             self.open_details(self.current)
+        elif self.stack.currentIndex() == 2:
+            self.tasks.submit(self.backend.installed, self.set_installed)
+        elif self.stack.currentIndex() == 3:
+            self.load_updates()
 
-    def terminal(self, command: list[str]):
-        if not self.backend.aur:
+    def terminal(self, command: list[str], allow_missing_yay: bool = False):
+        if not allow_missing_yay and not self.backend.aur:
             return self.show_error("AUR support is off or yay is not installed.")
-        for name, flag in (("konsole", ["-e"]), ("alacritty", ["-e"]), ("kitty", []),
-                           ("foot", []), ("gnome-terminal", ["--"]), ("xterm", ["-e"])):
+        self.operation_status.setText("A terminal operation is running. ArchStore will refresh when you return.")
+        self.operation_status.show()
+        for name, flag in (("konsole", ["-e"]), ("alacritty", ["-e"]), ("kitty", ["-e"]),
+                           ("foot", ["-e"]), ("gnome-terminal", ["--"]), ("xterm", ["-e"])):
             if shutil.which(name):
                 QProcess.startDetached(name, [*flag, *command])
                 return
@@ -705,6 +983,8 @@ def main() -> int:
     logging.basicConfig(filename=CONFIG / "archstore.log", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     app = QApplication(sys.argv)
+    app.setApplicationName("ArchStore")
+    app.setOrganizationName("ArchStore")
     window = Window(app)
     window.show()
     if not window.backend.pacman:
