@@ -1,0 +1,84 @@
+#!/usr/bin/python
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import sys
+import os
+from pathlib import Path
+
+
+NAME_RE = re.compile(r"^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$")
+CRITICAL = {
+    "pacman", "base", "glibc", "systemd", "filesystem",
+    "bash", "sudo", "polkit", "linux", "linux-lts",
+    "linux-zen", "linux-hardened",
+}
+LOCK = Path("/var/lib/pacman/db.lck")
+
+
+def fail(message: str, code: int = 2) -> int:
+    print(message, file=sys.stderr)
+    return code
+
+
+def valid_name(name: str) -> bool:
+    return bool(NAME_RE.fullmatch(name)) and not name.startswith("-")
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        return fail("This helper must be run through Polkit as root.", 126)
+    if len(sys.argv) < 2:
+        return fail("Missing action.")
+    action = sys.argv[1]
+
+    if action == "clean-cache":
+        paccache = shutil.which("paccache")
+        if not paccache:
+            return fail("paccache was not found.", 127)
+        if LOCK.exists():
+            return fail("Pacman's database is locked.", 126)
+        result = subprocess.run([paccache, "-r"], shell=False, timeout=900)
+        return result.returncode
+
+    if action not in ("install", "remove", "upgrade", "clean-cache", "refresh"):
+        return fail("Unsupported action.")
+
+    names = sys.argv[2:]
+    if action == "upgrade":
+        if names:
+            return fail("Upgrade does not accept package names.")
+        args = ["pacman", "-Syu"]
+    elif action == "refresh":
+        if names:
+            return fail("Refresh does not accept package names.")
+        args = ["pacman", "-Sy"]
+    else:
+        if not names:
+            return fail("No package names supplied.")
+        if any(not valid_name(name) for name in names):
+            return fail("Invalid package name.")
+        if action == "remove":
+            protected = sorted(set(names) & CRITICAL)
+            if protected:
+                return fail("Refusing to remove critical package: " + ", ".join(protected))
+            args = ["pacman", "-R", "--", *names]
+        else:
+            args = ["pacman", "-S", "--needed", "--", *names]
+
+    pacman = shutil.which("pacman")
+    if not pacman:
+        return fail("Pacman was not found.", 127)
+    if LOCK.exists():
+        return fail("Pacman's database is locked.", 126)
+    args[0] = pacman
+
+    result = subprocess.run(args, shell=False, timeout=7200)
+    return result.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

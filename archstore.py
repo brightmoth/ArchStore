@@ -16,9 +16,19 @@ import re
 import shutil
 import subprocess
 import sys
+import platform
+import urllib.parse
+import urllib.request
+import urllib.error
+from difflib import get_close_matches
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
+from time import monotonic
+
+from src.system.privileges import build_helper_command
+from src.metadata.appstream import AppStreamService, expand_search
 
 from PySide6.QtCore import QObject, QProcess, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
@@ -31,7 +41,13 @@ from PySide6.QtWidgets import (
 
 # ---------------------------------------------------------------- config
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "archstore"
-DEFAULTS = {"theme": "system", "aur": True, "source": "All"}
+DEFAULTS = {
+    "theme": "system",
+    "aur": True,
+    "source": "All",
+    "accent": "blue",
+    "density": "comfortable",
+}
 
 # Curated mapping: pacman has no application categories of its own.
 CATEGORIES = {
@@ -50,6 +66,25 @@ PROTECTED = {"base", "linux", "linux-lts", "linux-zen", "linux-firmware", "pacma
              "systemd", "glibc", "bash", "sudo", "polkit", "filesystem", "coreutils"}
 
 NAME_RE = re.compile(r"^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$")
+
+
+def redact_sensitive_text(text: str) -> str:
+    text = re.sub(
+        r"(authorization|password|token|secret)([=:]\s*)[^\s]+",
+        r"\1\2[REDACTED]",
+        text,
+        flags=re.IGNORECASE)
+    text = re.sub(
+        r"https://[^/\s]+:[^@\s]+@[^\s]+",
+        "[REDACTED_URL]",
+        text)
+    return text
+
+INSTALLED_TTL = 60
+SEARCH_TTL = 300
+DETAIL_TTL = 900
+CATEGORY_TTL = 300
+UPDATES_TTL = 300
 
 
 def load_config() -> dict:
@@ -73,12 +108,21 @@ class Package:
     source: str = "Official"       # "Official" or "AUR"
     installed: bool = False
     explicit: bool | None = None   # None = unknown
+    application_name: str = ""
+    kind: str = "Package"
+    developer: str = ""
+    maintainer: str = ""
+    website: str = ""
+    repository_url: str = ""
+    icon: str = ""
+    screenshot: str = ""
+    categories: list[str] | None = None
 
 
 # ---------------------------------------------------------------- backend
 def run(args: list[str], ok: tuple[int, ...] = (0,), timeout: int = 90) -> str:
     """Run a command without a shell, with untranslated output for parsing."""
-    logging.info("run: %s", " ".join(args))
+    logging.info("run: %s", redact_sensitive_text(" ".join(args)))
     env = os.environ | {"LC_ALL": "C.UTF-8"}
     proc = subprocess.run(args, capture_output=True, text=True, env=env, timeout=timeout)
     if proc.returncode not in ok:
@@ -90,6 +134,182 @@ def check_name(name: str) -> str:
     if not NAME_RE.match(name):
         raise ValueError(f"Invalid package name: {name!r}")
     return name
+
+
+def aur_makepkg_args() -> list[str]:
+    return [
+        "--syncdeps",
+        "--clean",
+        "--rmdeps",
+        "--install",
+        "--needed",
+    ]
+
+
+def aur_clone_url(package_base: str) -> str:
+    base = check_name(package_base)
+    return f"https://aur.archlinux.org/{base}.git"
+
+
+def parse_package_preview(text: str) -> dict:
+    """Parse Pacman's --print preview into a safe confirmation summary."""
+    install: list[str] = []
+    upgrade: list[str] = []
+    download_size = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        fields = line.split("|")
+        name = fields[0].strip()
+        if not name:
+            continue
+        try:
+            name = check_name(name)
+        except ValueError:
+            continue
+        install.append(name)
+        if len(fields) > 3:
+            size_text = fields[3].strip()
+            match = re.match(r"^([0-9]+)", size_text)
+            if match:
+                download_size += int(match.group(1))
+            else:
+                human = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*(KiB|MiB|GiB)", size_text)
+                if human:
+                    amount = float(human.group(1))
+                    unit = human.group(2)
+                    multiplier = {"KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}[unit]
+                    download_size += int(amount * multiplier)
+    unique_install = list(dict.fromkeys(install))
+    return {
+        "install": unique_install,
+        "upgrade": upgrade,
+        "remove": [],
+        "download_bytes": download_size,
+    }
+
+
+def format_transaction_preview(preview: dict, requested: list[str] | None = None) -> str:
+    install = preview.get("install", [])
+    upgrade = preview.get("upgrade", [])
+    remove = preview.get("remove", [])
+    lines: list[str] = []
+    requested = list(dict.fromkeys(requested or []))
+    if requested:
+        lines.append("Requested dependencies:")
+        lines.extend(f"- {name}" for name in requested)
+        lines.append("")
+    if install:
+        lines.append("Packages and dependencies to install:")
+        lines.extend(f"- {name}" for name in install)
+        lines.append("")
+    if upgrade:
+        lines.append("Packages to upgrade:")
+        lines.extend(f"- {name}" for name in upgrade)
+        lines.append("")
+    if remove:
+        lines.append("Packages to remove:")
+        lines.extend(f"- {name}" for name in remove)
+        lines.append("")
+    size = preview.get("download_bytes", 0)
+    if size:
+        lines.append(f"Download size: {size / 1024 / 1024:.1f} MiB")
+    else:
+        lines.append("Download size: unavailable")
+    if not install and not upgrade and not remove:
+        lines.append("No package changes reported.")
+    return "\n".join(lines)
+
+
+def parse_optional_dependencies(value: str) -> list[str]:
+    """Extract package names from Pacman/Yay's Optional Deps metadata."""
+    dependencies: list[str] = []
+    for line in re.split(r"\n| {2,}", value):
+        line = line.strip()
+        if not line:
+            continue
+        match = re.match(r"^([A-Za-z0-9@_+][A-Za-z0-9@._+-]*)(?:(?:<|>|=)[^\s:]*)?", line)
+        if not match:
+            continue
+        name = match.group(1)
+        try:
+            dependencies.append(check_name(name))
+        except ValueError:
+            continue
+    return list(dict.fromkeys(dependencies))
+
+
+def parse_required_dependencies(value: str) -> list[str]:
+    """Extract required package names from Pacman metadata."""
+    dependencies: list[str] = []
+    for line in re.split(r"\n| {2,}", value):
+        line = line.strip()
+        if not line:
+            continue
+        for part in re.split(r"\s+", line):
+            match = re.match(
+                r"^([A-Za-z0-9@_+][A-Za-z0-9@._+-]*)"
+                r"(?:[<>=].*)?$",
+                part)
+            if not match:
+                continue
+            try:
+                dependencies.append(check_name(match.group(1)))
+            except ValueError:
+                continue
+    return list(dict.fromkeys(dependencies))
+
+
+def package_provenance(
+        name: str,
+        source: str,
+        info: dict,
+        installed: bool = False) -> list[dict]:
+    upstream = (
+        info.get("Developer")
+        or info.get("AppStream Name")
+        or info.get("Application Name")
+        or "Unavailable")
+    maintainer = (
+        info.get("AUR Maintainer")
+        or info.get("Maintainer")
+        or info.get("Packager")
+        or "Unavailable")
+    if source == "AUR":
+        channel = "AUR community package"
+        channel_detail = info.get("AUR Package Base", name)
+    else:
+        repository = info.get("Repository", "")
+        channel = "Arch Linux repository"
+        if repository:
+            channel += " - " + repository
+        channel_detail = "Official package"
+    local = info.get("Installed Version", "")
+    return [
+        {"stage": "Upstream project", "name": upstream,
+         "detail": info.get("URL", "Homepage unavailable")},
+        {"stage": "Arch package maintainer", "name": maintainer,
+         "detail": "Packages software for " +
+                   ("AUR" if source == "AUR" else "Arch Linux")},
+        {"stage": "Distribution channel", "name": channel,
+         "detail": channel_detail},
+        {"stage": "Your system", "name":
+         ("Installed " + local) if installed and local
+         else ("Installed" if installed else "Not installed"),
+         "detail": "Install reason: " + info.get("Install Reason", "Unavailable")
+         if installed else "No local Pacman package selected"},
+    ]
+
+
+def parse_aur_rpc(text: str) -> dict:
+    """Parse the AUR RPC v5 info response for one package."""
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    results = payload.get("results", [])
+    return results[0] if results else {}
 
 
 def parse_search(text: str) -> list[Package]:
@@ -128,14 +348,14 @@ def parse_info(text: str) -> list[dict[str, str]]:
     return blocks
 
 
-def parse_updates(text: str, source: str) -> list[tuple[str, str, str, str]]:
+def parse_updates(text: str, source: str) -> list[tuple[str, str, str, str, str]]:
     """Parse `checkupdates`, `pacman -Qu`, or `yay -Qua` update lines."""
     rows = []
     for line in text.splitlines():
         match = re.match(r"^(\S+)\s+(\S+)\s+->\s+(\S+)(?:\s+.*)?$", line)
         if match:
             rows.append((match.group(1), match.group(2),
-                         match.group(3), source))
+                         match.group(3), source, ""))
     return rows
 
 
@@ -144,16 +364,30 @@ class Backend:
         self.cfg = cfg
         self.pacman = shutil.which("pacman")
         self.yay = shutil.which("yay")
+        self.appstream = AppStreamService()
         self._installed_names: set[str] = set()
+        self._installed_names_at = 0.0
+        self._installed_cache: list[Package] | None = None
+        self._installed_cache_at = 0.0
+        self._curated_cache: dict[tuple[str, ...], tuple[float, list[Package]]] = {}
+        self._detail_cache: dict[tuple[str, str], tuple[float, dict[str, str]]] = {}
+        self._updates_cache: tuple[float, tuple[list[tuple], str]] | None = None
+        self._cache_lock = RLock()
 
     @property
     def aur(self) -> bool:
         return bool(self.yay and self.cfg["aur"])
 
     def installed_names(self) -> set[str]:
+        with self._cache_lock:
+            if (self._installed_names_at
+                    and monotonic() - self._installed_names_at < INSTALLED_TTL):
+                return set(self._installed_names)
         names = set(run(["pacman", "-Qq"]).split())
-        self._installed_names = names
-        return names
+        with self._cache_lock:
+            self._installed_names = names
+            self._installed_names_at = monotonic()
+        return set(names)
 
     def reconcile_installed(self, packages: list[Package]) -> list[Package]:
         if not self._installed_names:
@@ -163,22 +397,75 @@ class Backend:
                 package.installed = package.name in self._installed_names
         return packages
 
+    def enrich_applications(self, packages: list[Package], limit: int = 60) -> list[Package]:
+        """Attach verified AppStream presentation fields to the first visible cards."""
+        if not self.appstream.cli:
+            return packages
+        for package in packages[:limit]:
+            if package.source != "Official":
+                continue
+            metadata = self.appstream.for_package(package.name)
+            if not metadata:
+                continue
+            package.application_name = metadata.name
+            package.kind = metadata.kind
+            package.developer = metadata.developer
+            package.website = metadata.homepage
+            package.repository_url = ""
+            package.icon = self.appstream.find_icon(metadata)
+            package.screenshot = metadata.screenshot
+            package.categories = metadata.categories
+            package.description = metadata.summary or metadata.description or package.description
+        return packages
+
     def search(self, query: str, source: str) -> tuple[list[Package], str]:
         # pacman treats terms as regex, so escape metacharacters.
-        terms = [re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", t) for t in query.split()]
+        expanded = expand_search(query)
+        synonym_search = len(expanded) > 1
+        terms = [re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", t)
+                 for t in (expanded[1:] if synonym_search else query.split())]
         results, warning = [], ""
         if source != "AUR" and self.pacman:
-            results += parse_search(run(["pacman", "-Ss", "--", *terms], ok=(0, 1)))
+            if synonym_search:
+                for term in terms:
+                    results += parse_search(
+                        run(["pacman", "-Ss", "--", term], ok=(0, 1)))
+            else:
+                results += parse_search(run(["pacman", "-Ss", "--", *terms], ok=(0, 1)))
         elif source != "AUR":
             warning = "Pacman is missing."
         if source != "Official" and self.aur and len(query) >= 3:
             try:  # an AUR/network failure must not hide official results
-                results += parse_search(
-                    run(["yay", "-Ss", "--aur", "--", *terms], ok=(0, 1)))
+                if synonym_search:
+                    for term in terms:
+                        results += parse_search(
+                            run(["yay", "-Ss", "--aur", "--", term], ok=(0, 1)))
+                else:
+                    results += parse_search(
+                        run(["yay", "-Ss", "--aur", "--", *terms], ok=(0, 1)))
             except (RuntimeError, subprocess.TimeoutExpired) as exc:
                 warning = f"{warning} AUR search failed: {exc}".strip()
         elif source == "AUR" and not self.aur:
             warning = f"{warning} AUR results are unavailable: yay is missing or disabled.".strip()
+        if source != "AUR":
+            try:
+                for metadata in self.appstream.search(query):
+                    if not metadata.package:
+                        continue
+                    results.append(Package(
+                        metadata.package,
+                        description=metadata.summary or metadata.description,
+                        source="Official",
+                        application_name=metadata.name,
+                        kind=metadata.kind,
+                        developer=metadata.developer,
+                        website=metadata.homepage,
+                        icon=self.appstream.find_icon(metadata),
+                        screenshot=metadata.screenshot,
+                        categories=metadata.categories,
+                    ))
+            except (RuntimeError, subprocess.TimeoutExpired, OSError):
+                pass
         seen: set[tuple[str, str]] = set()
         unique: list[Package] = []
         for package in results:
@@ -190,29 +477,54 @@ class Backend:
         low = query.lower()
         results.sort(key=lambda p: (p.name != low, low not in p.name, p.name))
         self.reconcile_installed(results)
-        return results[:400], warning
+        results = results[:400]
+        self.enrich_applications(results)
+        return results, warning
 
     def installed(self) -> list[Package]:
+        with self._cache_lock:
+            if (self._installed_cache is not None
+                    and monotonic() - self._installed_cache_at < INSTALLED_TTL):
+                return list(self._installed_cache)
         foreign = set(run(["pacman", "-Qmq"], ok=(0, 1)).split())
-        return [Package(
+        packages = [Package(
             d["Name"], d.get("Version", ""), d.get("Description", ""),
             # "foreign" = not in a sync repo: usually AUR, sometimes a local build
             "AUR" if d["Name"] in foreign else "Official", True,
             d.get("Install Reason", "").startswith("Explicitly"))
             for d in parse_info(run(["pacman", "-Qi"]))]
+        self.enrich_applications(packages)
+        with self._cache_lock:
+            self._installed_cache = packages
+            self._installed_cache_at = monotonic()
+        return list(packages)
 
     def curated(self, names: list[str]) -> list[Package]:
         """Return only the curated names that really exist in the repos."""
+        key = tuple(names)
+        with self._cache_lock:
+            cached = self._curated_cache.get(key)
+            if cached and monotonic() - cached[0] < CATEGORY_TTL:
+                return list(cached[1])
         have = self.installed_names()
         # pacman -Si exits 1 if any name is missing, but still prints the rest
         data = parse_info(run(["pacman", "-Si", "--", *names], ok=(0, 1)))
         unique = {d["Name"]: d for d in reversed(data)}
-        return [Package(n, unique[n].get("Version", ""),
-                        unique[n].get("Description", ""), installed=n in have)
-                for n in names if n in unique]
+        packages = [Package(n, unique[n].get("Version", ""),
+                            unique[n].get("Description", ""), installed=n in have)
+                    for n in names if n in unique]
+        self.enrich_applications(packages)
+        with self._cache_lock:
+            self._curated_cache[key] = (monotonic(), packages)
+        return list(packages)
 
     def details(self, pkg: Package) -> dict[str, str]:
         name = check_name(pkg.name)
+        key = (pkg.source, name)
+        with self._cache_lock:
+            cached = self._detail_cache.get(key)
+            if cached and monotonic() - cached[0] < DETAIL_TTL:
+                return dict(cached[1])
         local = parse_info(run(["pacman", "-Qi", "--", name], ok=(0, 1)))
         tool = "yay" if pkg.source == "AUR" and self.yay else "pacman"
         try:
@@ -221,12 +533,70 @@ class Backend:
             remote = []
         info = (remote[0] if remote else {}) | {
             k: v for k, v in (local[0] if local else {}).items()
-            if k in ("Installed Size", "Install Reason")}
+            if k in (
+                "Installed Size", "Install Reason", "Required By",
+                "Optional For", "Depends On", "Optional Deps")}
         if local:
             info["Installed Version"] = local[0].get("Version", "")
-        return info or (local[0] if local else {})
+        info = info or (local[0] if local else {})
+        if pkg.source == "Official":
+            metadata = self.appstream.for_package(name)
+            if metadata:
+                info.setdefault("Application Name", metadata.name)
+                info.setdefault("Developer", metadata.developer)
+                info.setdefault("License", metadata.license or info.get("Licenses", ""))
+                info.setdefault("URL", metadata.homepage or info.get("URL", ""))
+                info.setdefault("AppStream Description", metadata.summary or metadata.description)
+                info.setdefault("AppStream Kind", metadata.kind)
+                info.setdefault("Categories", ", ".join(metadata.categories or []))
+                info.setdefault("Screenshot", metadata.screenshot)
+                icon = self.appstream.find_icon(metadata)
+                if icon:
+                    info.setdefault("Icon", icon)
+        else:
+            try:
+                params = urllib.parse.urlencode({"v": "5", "type": "info",
+                                                 "arg[]": name})
+                with urllib.request.urlopen(
+                        "https://aur.archlinux.org/rpc/?" + params,
+                        timeout=15) as response:
+                    aur = parse_aur_rpc(response.read().decode("utf-8"))
+            except (OSError, urllib.error.URLError, TimeoutError):
+                aur = {}
+            if aur:
+                info.setdefault("AUR Maintainer", aur.get("Maintainer", "None"))
+                info.setdefault("AUR Out of Date",
+                                "Yes" if aur.get("OutOfDate") else "No")
+                info.setdefault("AUR Source", aur.get("URL", ""))
+                info.setdefault("AUR Package Base",
+                                aur.get("PackageBase", name))
+                info.setdefault("AUR Version", aur.get("Version", ""))
+                info.setdefault("AUR Package Base", aur.get("PackageBase", name))
+                info.setdefault("AUR Votes", str(aur.get("NumVotes", "")))
+                info.setdefault("AUR Popularity", str(aur.get("Popularity", "")))
+                info.setdefault("AUR Last Modified",
+                                str(aur.get("LastModified", "")))
+                info.setdefault("AUR URL", aur.get("URL", ""))
+                info.setdefault("Description",
+                                aur.get("Description", info.get("Description", "")))
+                info.setdefault("Depends On",
+                                "  ".join(aur.get("Depends", [])))
+                info.setdefault("Optional Deps",
+                                "\n".join(
+                                    aur.get("OptDepends", [])
+                                    if isinstance(aur.get("OptDepends"), list)
+                                    else []))
+        with self._cache_lock:
+            self._detail_cache[key] = (monotonic(), dict(info))
+        return dict(info)
 
-    def updates(self) -> tuple[list[tuple], str]:
+    def updates(self, force: bool = False) -> tuple[list[tuple], str]:
+        with self._cache_lock:
+            if (not force
+                    and self._updates_cache is not None
+                    and monotonic() - self._updates_cache[0] < UPDATES_TTL):
+                rows, note = self._updates_cache[1]
+                return list(rows), note
         note = ""
         # checkupdates syncs a temporary database, so it can't cause partial upgrades
         if shutil.which("checkupdates"):
@@ -241,13 +611,170 @@ class Backend:
                 rows += parse_updates(text, "AUR")
             except (RuntimeError, subprocess.TimeoutExpired) as exc:
                 note += f" AUR check failed: {exc}"
-        return rows, note
+        if rows:
+            sizes: dict[str, str] = {}
+            sources = (
+                ("Official", "pacman"),
+                ("AUR", "yay"),
+            )
+            for source, tool in sources:
+                names = [row[0] for row in rows if row[3] == source]
+                if not names or not shutil.which(tool):
+                    continue
+                try:
+                    info = parse_info(run([tool, "-Si", "--", *names],
+                                          ok=(0, 1), timeout=180))
+                    for block in info:
+                        if block.get("Name"):
+                            sizes[block["Name"]] = block.get("Download Size", "")
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    pass
+            rows = [
+                (name, installed, available, source, sizes.get(name, ""))
+                for name, installed, available, source, _size in rows
+            ]
+        result = (rows, note)
+        with self._cache_lock:
+            self._updates_cache = (monotonic(), (list(rows), note))
+        return result
 
-    def preview(self, action: str, name: str) -> str:
+    def system_overview(self) -> dict:
+        os_info = {}
+        try:
+            for line in Path("/etc/os-release").read_text().splitlines():
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    os_info[key] = value.strip('"')
+        except OSError:
+            pass
+        pacman_version = run(["pacman", "--version"], ok=(0,), timeout=30).splitlines()
+        installed_count = len(self.installed_names())
+        update_rows, update_note = self.updates(force=True)
+        usage = shutil.disk_usage("/")
+        return {
+            "distribution": os_info.get("PRETTY_NAME", "Arch Linux"),
+            "architecture": platform.machine(),
+            "pacman": pacman_version[0].replace(" ", " ", 1) if pacman_version else "Unknown",
+            "yay": "Available" if self.yay else "Not installed",
+            "installed": installed_count,
+            "updates": len(update_rows),
+            "disk_free": usage.free,
+            "disk_total": usage.total,
+            "update_note": update_note,
+        }
+
+    def orphan_packages(self) -> list[str]:
+        return sorted(set(run(["pacman", "-Qtdq"], ok=(0, 1)).split()))
+
+    def aur_pkgbuild(self, package: str, package_base: str = "") -> str:
+        name = check_name(package)
+        base = check_name(package_base) if package_base else name
+        url = (
+            "https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD"
+            "?h=" + urllib.parse.quote(base, safe="")
+        )
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "ArchStore/0.1"})
+            with urllib.request.urlopen(request, timeout=15) as response:
+                text = response.read().decode("utf-8", errors="replace")
+                return text[:50000]
+        except (OSError, urllib.error.URLError, TimeoutError):
+            return "The PKGBUILD could not be retrieved. Open the AUR page to review it manually."
+
+    def cache_info(self) -> dict:
+        cache = Path("/var/cache/pacman/pkg")
+        files: list[dict] = []
+        total = 0
+        if cache.is_dir():
+            for path in cache.iterdir():
+                if path.is_file():
+                    try:
+                        size = path.stat().st_size
+                    except OSError:
+                        continue
+                    total += size
+                    files.append({"name": path.name, "size": size})
+        files.sort(key=lambda item: item["name"])
+        return {"bytes": total, "files": files[-200:]}
+
+    def pacman_log(self, lines: int = 200) -> str:
+        log = Path("/var/log/pacman.log")
+        try:
+            output = log.read_text(errors="replace").splitlines()
+            return "\n".join(output[-lines:])
+        except OSError:
+            return "Pacman log is unavailable."
+
+    def mirror_status(self) -> dict:
+        mirrorlist = Path("/etc/pacman.d/mirrorlist")
+        mirrors: list[str] = []
+        try:
+            for line in mirrorlist.read_text(errors="replace").splitlines():
+                line = line.strip()
+                if line.startswith("Server ="):
+                    mirrors.append(line.split("=", 1)[1].strip())
+        except OSError:
+            pass
+        return {
+            "count": len(mirrors),
+            "mirrors": mirrors[:30],
+            "reflector": bool(shutil.which("reflector")),
+            "path": str(mirrorlist),
+        }
+
+    def refresh_database(self) -> str:
+        return run(["pacman", "-Sy"], ok=(0,))
+
+    def fuzzy_expand(self, query: str, candidates: list[str]) -> list[str]:
+        low = query.lower().strip()
+        return get_close_matches(low, candidates, n=8, cutoff=0.55)
+
+    def preview(self, action: str, name: str, extra_names: list[str] | None = None) -> str:
         """Ask pacman what would change, without changing anything."""
         flag = "-S" if action == "install" else "-R"
+        names = [check_name(name)]
+        names.extend(check_name(extra) for extra in (extra_names or []))
         return run(["pacman", flag, "--print", "--print-format", "%n %v",
-                    "--", check_name(name)]).strip()
+                    "--", *names]).strip()
+
+    def preview_transaction(
+            self, action: str, name: str,
+            extra_names: list[str] | None = None) -> dict:
+        names = [check_name(name)]
+        names.extend(check_name(extra) for extra in (extra_names or []))
+        if action == "install":
+            text = run([
+                "pacman", "-S", "--print", "--print-format",
+                "%n|%v|%l|%s", "--", *names], ok=(0, 1), timeout=180)
+        else:
+            text = run([
+                "pacman", "-R", "--print", "--print-format",
+                "%n|%v|%l|%s", "--", *names], ok=(0, 1), timeout=180)
+        preview = parse_package_preview(text)
+        if action == "install":
+            installed = self.installed_names()
+            preview["upgrade"] = [
+                package for package in preview["install"] if package in installed]
+            preview["install"] = [
+                package for package in preview["install"] if package not in installed]
+            preview["remove"] = []
+        else:
+            preview["remove"] = preview["install"]
+            preview["install"] = []
+            preview["upgrade"] = []
+        return preview
+
+    def invalidate_caches(self) -> None:
+        with self._cache_lock:
+            self._installed_names = set()
+            self._installed_names_at = 0.0
+            self._installed_cache = None
+            self._installed_cache_at = 0.0
+            self._curated_cache.clear()
+            self._detail_cache.clear()
+            self._updates_cache = None
 
 
 # ---------------------------------------------------------------- tasks
@@ -380,9 +907,13 @@ def sort_packages(packages: list[Package], mode: str) -> list[Package]:
 class PackageGrid(QScrollArea):
     """Card-based package browser."""
 
+    PAGE_SIZE = 60
+
     def __init__(self, open_package):
         super().__init__()
         self.open_package = open_package
+        self.packages: list[Package] = []
+        self.visible_count = 0
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.container = QWidget()
@@ -396,16 +927,13 @@ class PackageGrid(QScrollArea):
             item = self.grid.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
+        self.packages = []
+        self.visible_count = 0
 
-    def show_packages(self, packages: list[Package]):
-        self.clear()
-        if not packages:
-            empty = QLabel("No packages match the current filters.")
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setContentsMargins(20, 40, 20, 40)
-            self.grid.addWidget(empty, 0, 0)
-            return
-        for index, package in enumerate(packages):
+    def render_next_page(self):
+        next_count = min(self.visible_count + self.PAGE_SIZE, len(self.packages))
+        for index in range(self.visible_count, next_count):
+            package = self.packages[index]
             card = QFrame()
             card.setObjectName("packageCard")
             card.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -438,6 +966,33 @@ class PackageGrid(QScrollArea):
 
             row, column = divmod(index, 3)
             self.grid.addWidget(card, row, column)
+        self.visible_count = next_count
+        self._remove_load_more()
+        if self.visible_count < len(self.packages):
+            load_more = QPushButton(
+                f"Load more ({len(self.packages) - self.visible_count} remaining)")
+            load_more.clicked.connect(self.render_next_page)
+            row = (self.visible_count + 2) // 3
+            self.grid.addWidget(load_more, row, 0, 1, 3)
+
+    def _remove_load_more(self):
+        for index in reversed(range(self.grid.count())):
+            item = self.grid.itemAt(index)
+            widget = item.widget()
+            if isinstance(widget, QPushButton) and widget.text().startswith("Load more"):
+                self.grid.removeWidget(widget)
+                widget.deleteLater()
+
+    def show_packages(self, packages: list[Package]):
+        self.clear()
+        if not packages:
+            empty = QLabel("No packages match the current filters.")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setContentsMargins(20, 40, 20, 40)
+            self.grid.addWidget(empty, 0, 0)
+            return
+        self.packages = list(packages)
+        self.render_next_page()
 
 
 class Window(QMainWindow):
@@ -453,9 +1008,12 @@ class Window(QMainWindow):
         self.current: Package | None = None
         self.process: QProcess | None = None
         self.pending_yay_build = False
-        self.search_cache: dict[tuple[str, str], tuple[list[Package], str]] = {}
-        self.detail_cache: dict[tuple[str, str], dict[str, str]] = {}
-        self.category_cache: dict[str, list[Package]] = {}
+        self.search_cache: dict[
+            tuple[str, str], tuple[float, tuple[list[Package], str]]] = {}
+        self.detail_cache: dict[
+            tuple[str, str], tuple[float, dict[str, str]]] = {}
+        self.category_cache: dict[
+            str, tuple[float, list[Package]]] = {}
         self.setWindowTitle("ArchStore")
         self.resize(1100, 720)
 
@@ -491,8 +1049,6 @@ class Window(QMainWindow):
         self.setCentralWidget(root)
         self.apply_theme()
         self.nav.setCurrentRow(0)
-        if self.backend.pacman:
-            self.tasks.submit(self.backend.installed, self.set_installed)
         QShortcut(QKeySequence("Ctrl+L"), self, activated=self.focus_search)
         QShortcut(QKeySequence("/"), self, activated=self.focus_search)
         QShortcut(QKeySequence("Escape"), self, activated=self.back_from_details)
@@ -570,7 +1126,7 @@ class Window(QMainWindow):
         self.update_note.setWordWrap(True)
         self.update_list = table(["Package", "Installed", "Available", "Source"])
         row = QHBoxLayout()
-        row.addWidget(button("Check for updates", self.load_updates))
+        row.addWidget(button("Check for updates", lambda: self.load_updates(force=True)))
         row.addWidget(button("Upgrade official packages", self.upgrade))
         row.addWidget(button("Upgrade with yay (terminal)",
                              lambda: self.terminal(["yay", "-Syu"])))
@@ -622,9 +1178,15 @@ class Window(QMainWindow):
         self.detail_text = QPlainTextEdit(readOnly=True)
         self.links = QHBoxLayout()
         self.action = button("Install", self.package_action)
+        self.recommended_action = button(
+            "Install recommended dependencies",
+            self.recommended_dependencies_action)
+        self.recommended_action.hide()
+        self.optional_dependencies: list[str] = []
         row = QHBoxLayout()
         row.addWidget(button("Back", lambda: self.open_page(self.nav.currentRow())))
         row.addStretch()
+        row.addWidget(self.recommended_action)
         row.addWidget(self.action)
         layout.addWidget(self.detail_text)
         layout.addLayout(self.links)
@@ -650,7 +1212,8 @@ class Window(QMainWindow):
             self.tasks.submit(lambda: self.backend.curated(names),
                               self.featured.show_packages)
         elif index == 2:
-            self.tasks.submit(self.backend.installed, self.set_installed)
+            if not self.installed_cache:
+                self.tasks.submit(self.backend.installed, self.set_installed)
         elif index == 4:
             self.load_category()
 
@@ -659,12 +1222,15 @@ class Window(QMainWindow):
 
         def done(packages):
             if chosen == self.category.currentText():  # ignore stale replies
-                self.category_cache[chosen] = packages
+                self.category_cache[chosen] = (monotonic(), packages)
                 shown = sort_packages(packages, self.category_sort.currentText())
                 self.category_list.show_packages(shown)
         cached = self.category_cache.get(chosen)
+        if cached is not None and monotonic() - cached[0] < CATEGORY_TTL:
+            done(cached[1])
+            return
         if cached is not None:
-            done(cached)
+            done(cached[1])
         self.tasks.submit(lambda: self.backend.curated(CATEGORIES[chosen]), done)
 
     def search_for(self, text: str):
@@ -685,12 +1251,15 @@ class Window(QMainWindow):
         key = (query.lower(), source)
         cached = self.search_cache.get(key)
         if cached:
-            self.found, warning = cached
+            cached_at, (cached_packages, warning) = cached
+            self.found = cached_packages
             self.filter_results()
             if warning:
                 self.status.setText(f"Cached result. {warning}")
             else:
                 self.status.setText("Cached result. Refreshing...")
+            if monotonic() - cached_at < SEARCH_TTL:
+                return
         else:
             self.status.setText("Searching...")
 
@@ -698,7 +1267,7 @@ class Window(QMainWindow):
             if ticket != self.search_id:
                 return
             self.found, warning = result
-            self.search_cache[key] = result
+            self.search_cache[key] = (monotonic(), result)
             self.filter_results()
             if warning:
                 self.status.setText(warning)
@@ -724,6 +1293,7 @@ class Window(QMainWindow):
 
     def refresh_installed(self):
         self.installed_status.setText("Refreshing installed packages...")
+        self.backend.invalidate_caches()
         self.tasks.submit(self.backend.installed, self.set_installed)
 
     def filter_installed(self):
@@ -733,7 +1303,7 @@ class Window(QMainWindow):
             if (text in p.name.lower() or text in p.description.lower())
             and (mode == "All" or p.source == mode or (mode == "Explicit" and p.explicit))])
 
-    def load_updates(self):
+    def load_updates(self, force: bool = False):
         self.update_note.setText("Checking...")
         self.update_list.clear()
 
@@ -742,7 +1312,7 @@ class Window(QMainWindow):
             self.update_note.setText(f"{len(rows)} updates available. {note}")
             for row in rows:
                 self.update_list.addTopLevelItem(QTreeWidgetItem(list(row)))
-        self.tasks.submit(self.backend.updates, done)
+        self.tasks.submit(lambda: self.backend.updates(force=force), done)
 
     # ---- details
     def open_details(self, pkg: Package):
@@ -754,7 +1324,10 @@ class Window(QMainWindow):
             self.links.takeAt(0).widget().deleteLater()
         cached = self.detail_cache.get(key)
         if cached is not None:
-            self.show_details(pkg, cached)
+            cached_at, info = cached
+            self.show_details(pkg, info)
+            if monotonic() - cached_at < DETAIL_TTL:
+                return
             self.detail_text.setPlainText(
                 self.detail_text.toPlainText() + "\n\nRefreshing package metadata...")
         else:
@@ -763,13 +1336,17 @@ class Window(QMainWindow):
 
         def done(info):
             if self.current is pkg:
-                self.detail_cache[key] = info
+                self.detail_cache[key] = (monotonic(), info)
                 self.show_details(pkg, info)
         self.tasks.submit(lambda: self.backend.details(pkg), done)
 
     def show_details(self, pkg: Package, info: dict):
         pkg.installed = "Installed Version" in info or pkg.installed
         url = info.get("URL", "")
+        self.optional_dependencies = parse_optional_dependencies(
+            info.get("Optional Deps", ""))
+        self.recommended_action.setEnabled(False)
+        self.recommended_action.hide()
         lines = [info.get("Description", pkg.description), "",
                  f"Source: {pkg.source}",
                  "Upstream developer: not provided by package metadata",
@@ -805,6 +1382,15 @@ class Window(QMainWindow):
         self.action.setText("System package" if protected
                             else "Uninstall" if pkg.installed else "Install")
         self.action.setEnabled(not protected)
+        if self.optional_dependencies and not protected:
+            self.recommended_action.setText(
+                f"Install {len(self.optional_dependencies)} recommended "
+                f"{'dependency' if len(self.optional_dependencies) == 1 else 'dependencies'}")
+            self.recommended_action.setEnabled(True)
+            self.recommended_action.show()
+        else:
+            self.recommended_action.setEnabled(False)
+            self.recommended_action.hide()
 
     # ---- package operations
     def package_action(self):
@@ -829,14 +1415,44 @@ class Window(QMainWindow):
                 flag = "-S" if action == "install" else "-R"
                 extra = ["--needed"] if action == "install" else []
                 self.privileged(
-                    [flag, *extra, "--noconfirm", "--", pkg.name],
+                    [flag, *extra, "--", pkg.name],
                     f"{verb}ing {pkg.name}...")
         self.tasks.submit(lambda: self.backend.preview(action, pkg.name), confirm)
+
+    def recommended_dependencies_action(self):
+        pkg = self.current
+        if pkg is None or not self.optional_dependencies:
+            return
+        names = [pkg.name] if not pkg.installed else []
+        names.extend(self.optional_dependencies)
+        names = list(dict.fromkeys(names))
+        if pkg.source == "AUR":
+            if self.ask(
+                "Install recommended dependencies?\n\n"
+                f"The following packages will be sent to Yay:\n"
+                f"{chr(10).join(names)}\n\nContinue?"
+            ):
+                self.terminal(["yay", "-S", "--", *names])
+            return
+
+        def confirm(changes):
+            if self.ask(
+                "Install these recommended dependencies?\n\n"
+                f"{changes}\n\nOnly missing packages will be installed."
+            ):
+                self.privileged(
+                    ["-S", "--needed", "--", *names],
+                    "Installing recommended dependencies...")
+
+        self.tasks.submit(
+            lambda: self.backend.preview("install", names[0],
+                                         names[1:] if len(names) > 1 else None),
+            confirm)
 
     def upgrade(self):
         if self.ask("Upgrade the whole system (pacman -Syu)? This can change many "
                     "packages and may need follow-up steps."):
-            self.privileged(["-Syu", "--noconfirm"], "Upgrading the system...")
+            self.privileged(["-Syu"], "Upgrading the system...")
 
     def update_yay_status(self):
         if self.backend.yay:
@@ -870,7 +1486,7 @@ class Window(QMainWindow):
             return
         self.pending_yay_build = True
         self.privileged(
-            ["-S", "--needed", "--noconfirm", "--", "git", "base-devel"],
+            ["-S", "--needed", "--", "git", "base-devel"],
             "Installing git and base-devel...")
 
     def ask(self, message: str) -> bool:
@@ -884,10 +1500,22 @@ class Window(QMainWindow):
         if Path("/var/lib/pacman/db.lck").exists():
             return self.show_error("The pacman database is locked. Close other "
                                    "package managers and try again.")
-        if not shutil.which("pkexec"):
-            return self.show_error("pkexec not found. Install polkit.")
+        if "-Syu" in args:
+            helper_command = build_helper_command("upgrade", [])
+        elif args and args[0] == "-R":
+            names = args[args.index("--") + 1:] if "--" in args else []
+            helper_command = build_helper_command("remove", names)
+        elif args and args[0] == "-S":
+            names = args[args.index("--") + 1:] if "--" in args else []
+            helper_command = build_helper_command("install", names)
+        else:
+            helper_command = None
+        if helper_command is None:
+            return self.show_error(
+                "The ArchStore privileged helper is unavailable or this action is blocked.")
         self.action.setEnabled(False)
         self.action.setText("Working...")
+        self.recommended_action.setEnabled(False)
         self.log.show()
         self.operation_status.setText(status)
         self.operation_status.show()
@@ -901,7 +1529,7 @@ class Window(QMainWindow):
         proc.errorOccurred.connect(
             lambda e: e == QProcess.ProcessError.FailedToStart
             and self.operation_done(-1))
-        proc.start("pkexec", [self.backend.pacman, *args])
+        proc.start(helper_command[0], helper_command[1:])
 
     def operation_done(self, code: int, *_):
         if self.process is None:
@@ -929,6 +1557,7 @@ class Window(QMainWindow):
         self.search_cache.clear()
         self.detail_cache.clear()
         self.category_cache.clear()
+        self.backend.invalidate_caches()
         self.tasks.submit(self.backend.installed, self.set_installed)
         if self.backend.pacman:
             self.tasks.submit(self.backend.installed_names, lambda _=None: None)
@@ -979,17 +1608,8 @@ def main() -> int:
     if os.geteuid() == 0:
         print("Do not run ArchStore as root.", file=sys.stderr)
         return 1
-    CONFIG.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(filename=CONFIG / "archstore.log", level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
-    app = QApplication(sys.argv)
-    app.setApplicationName("ArchStore")
-    app.setOrganizationName("ArchStore")
-    window = Window(app)
-    window.show()
-    if not window.backend.pacman:
-        window.show_error("Pacman was not found. ArchStore needs Arch Linux.")
-    return app.exec()
+    from main import main as qml_main
+    return qml_main()
 
 
 if __name__ == "__main__":

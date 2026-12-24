@@ -2,6 +2,56 @@
 
 **A modern, minimal software centre for Arch Linux.**
 
+## Known Issues
+
+> Status: the current QML application is functional and has passed real-system
+> testing for core launch, installation and package-operation workflows. The
+> GTK4/libadwaita migration is under development on `migration/gtk4` and is not
+> a release candidate.
+
+- **Privileged helper review is pending independent authorization review.**
+  The helper is allow-listed and root-only, but release use should wait for a
+  separate Linux/Arch security review.
+- **GTK migration is incomplete.** GTK package details and confirmations are
+  not fully implemented yet, and Activity/AUR operation streaming is not fully
+  wired to the Gio process manager.
+- **AUR builds need real VM validation per package.** PKGBUILD review and
+  `makepkg` run in-app; unusual build scripts, dependencies or prompts may
+  still require additional handling.
+- **AppStream metadata is optional.** Friendly names, icons, categories,
+  screenshots and developer data only appear when local AppStream metadata
+  provides them.
+- **AppStream screenshot URLs are not guaranteed to be available or safe to
+  cache.** Missing screenshots fall back to package text without a placeholder
+  being invented.
+- **Package classification is heuristic.** Applications, CLI tools and libraries
+  are not completely mapped; `Kind=Package` is the safe fallback.
+- **Synonym and fuzzy search are basic.** They are not semantic search and can
+  return unrelated Pacman/AUR matches.
+- **Update checks depend on system tools.** AUR checks require Yay;
+  `checkupdates` from `pacman-contrib` provides safer official update data.
+- **Mirror editing is not implemented.** ArchStore displays configured mirrors
+  but does not regenerate or modify `pacman.d/mirrorlist`.
+- **Package source comparison is incomplete.** Official and AUR versions are
+  not yet displayed side-by-side with source and maintainer warnings.
+- **Optional-dependency explanations are metadata-dependent.** Pacman text
+  may lack a clear description or use providers with version constraints.
+- **Package-history tracking begins when ArchStore records an operation.**
+  Existing system package history is not reconstructable.
+- **Snapshot support is detection/review only.** Automatic snapshot creation
+  is not implemented.
+- **Security advisories are not integrated.** Up-to-date or vulnerable status
+  cannot be determined from Pacman/AUR metadata alone.
+- **Community collections, plugins and remote management are not implemented.**
+- **Accessibility verification is incomplete.** Basic QML screen-reader names
+  exist, but keyboard-only and screen-reader testing needs further work.
+- **Arch-based distribution support is best effort.** Behavior can differ when
+  Pacman-compatible systems use alternate repositories or package tools.
+- **QML and GTK dependencies must not be mixed in one process.** Run the QML
+  entry or GTK entry separately; the migration branch is not yet feature parity.
+- **Installation scripts require explicit administrative access.** Do not run
+  them as root; Polkit handles privileged package operations.
+
 ArchStore is a graphical software manager designed specifically for Arch Linux and Arch-based distributions. It provides a clean and intuitive way to discover, search, inspect, install, update and uninstall software through a graphical interface.
 
 Built with Python and PySide6, ArchStore uses existing Arch Linux package management tools, primarily Pacman, with optional Yay integration for accessing the Arch User Repository (AUR).
@@ -76,12 +126,12 @@ AUR packages are clearly distinguished from official repository packages.
 |---|---|
 | Programming Language | Python 3 |
 | GUI Framework | PySide6 |
-| UI Styling | Qt Stylesheets (QSS) |
+| UI Styling | QML themes and reusable Qt Quick components |
 | Package Manager | Pacman |
 | AUR Integration | Yay |
 | System Integration | Linux utilities / Polkit |
 | Testing | pytest |
-| Configuration | JSON / TOML |
+| Configuration | JSON; SQLite for history, favourites and cache |
 
 ### Why Python and PySide6?
 
@@ -98,28 +148,23 @@ The project follows a modular architecture to separate the graphical interface, 
 ```text
 archstore/
 │
+├── main.py
 ├── archstore.py
 ├── requirements.txt
 ├── README.md
 ├── AGENTS.md
 ├── DETAILS.MD
+├── ROADMAP.md
+├── SUMMARY.md
+├── SECURITY.md
 │
 ├── src/
 │   ├── core/
-│   ├── package_manager/
-│   │   ├── pacman.py
-│   │   ├── yay.py
-│   │   └── package_service.py
-│   │
-│   ├── system/
-│   │
-│   ├── ui/
-│   │   ├── pages/
-│   │   ├── components/
-│   │   └── styles/
-│   │
-│   ├── services/
-│   └── utils/
+│   │   └── application.py
+│   ├── database/
+│   │   └── database.py
+│   └── ui/
+│       └── main.qml
 │
 ├── tests/
 │
@@ -153,12 +198,33 @@ AUR functionality will be unavailable if Yay is not installed, but official repo
 
 ## Installation
 
-### Clone the Repository
+### Install on Arch Linux
+
+After cloning the repository, run the installer:
 
 ```bash
 git clone https://github.com/brightmoth/ArchStore.git
 cd ArchStore
+./install.sh
 ```
+
+The installer verifies that pacman dependencies are present, copies the app into
+`~/.local/share/archstore`, creates `~/.local/bin/archstore`, and adds an application
+menu entry. Open **ArchStore** from the menu or run `archstore` in a terminal.
+
+To remove it:
+
+```bash
+./install.sh --uninstall
+```
+
+To remove it and also delete saved settings and logs:
+
+```bash
+./install.sh --uninstall --purge
+```
+
+### Development Installation
 
 ### Create a Virtual Environment
 
@@ -176,11 +242,13 @@ pip install -r requirements.txt
 ### Run ArchStore
 
 ```bash
-python archstore.py
+python main.py
 ```
 
 ArchStore refuses to run as root. Pacman operations use `pkexec`/Polkit, while AUR
-operations open an available terminal so Yay can handle build review and prompts.
+operations clone the selected package, show the PKGBUILD in-app and stream
+`makepkg` build output inside ArchStore. The build is cancelled unless the
+reviewed PKGBUILD is confirmed.
 
 ### Installing Yay
 
@@ -261,6 +329,11 @@ Additional project documentation:
 | `README.md` | Project introduction, requirements and setup |
 | `AGENTS.md` | Instructions and development guidelines for AI coding agents |
 | `DETAILS.MD` | Full application specification and feature descriptions |
+| `ROADMAP.md` | Implementation phases and release/testing gates |
+| `SUMMARY.md` | Architecture, status and project overview |
+| `SECURITY.md` | Security policy and vulnerability reporting |
+| `SECURITY_REVIEW.md` | Privileged-helper release review checklist |
+| `UI_changes_NEW.md` | Planned GTK4/libadwaita UI migration |
 
 ---
 
