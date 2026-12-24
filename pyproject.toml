@@ -1,0 +1,23 @@
+[project]
+name = "archstore"
+version = "0.1.0"
+description = "A graphical package manager for Arch Linux"
+requires-python = ">=3.11"
+dependencies = ["PySide6>=6.7"]
+
+[project.scripts]
+archstore = "main:main"
+archstore-gtk = "main_gtk:main"
+
+[project.optional-dependencies]
+gtk4 = ["PyGObject>=3.50"]
+
+[tool.setuptools]
+py-modules = ["archstore"]
+
+[tool.setuptools.packages.find]
+include = ["src*", "src.*"]
+
+[tool.pytest.ini_options]
+testpaths = ["test_archstore.py"]
+addopts = "-ra"
